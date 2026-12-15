@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>NEXORA — Offline</title>
+    <style>
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: grid;
+        place-items: center;
+        background: #050811;
+        color: #e2e8f0;
+        font-family: "Segoe UI", system-ui, sans-serif;
+        padding: 24px;
+      }
+      .card {
+        max-width: 440px;
+        background: #10182b;
+        border: 1px solid rgba(6, 182, 212, 0.3);
+        border-radius: 16px;
+        padding: 32px;
+        text-align: center;
+      }
+      h1 { color: #38bdf8; margin-top: 0; font-size: 1.5rem; }
+      p { color: #94a3b8; line-height: 1.6; }
+      button {
+        margin-top: 16px;
+        background: #0284c7;
+        color: white;
+        border: none;
+        padding: 12px 20px;
+        border-radius: 10px;
+        font-size: 1rem;
+        cursor: pointer;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <h1>NEXORA is Offline</h1>
+      <p>
+        You are currently disconnected from the internet. Private emails, alerts, and tokens are never cached offline for your security.
+      </p>
+      <p>Reconnect to view live scan status and recruitment alerts.</p>
+      <button onclick="window.location.reload()">Try Again</button>
+    </div>
+  </body>
+</html>
