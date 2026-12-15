@@ -7,8 +7,12 @@ services:
     startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /api/health
     envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
       - key: APP_ENV
         value: production
+      - key: GMAIL_SYNC_INTERVAL_SECONDS
+        value: "30"
       - key: SECRET_KEY
         generateValue: true
       - key: TOKEN_ENCRYPTION_KEY
@@ -41,6 +45,12 @@ services:
         sync: false
       - key: SMTP_USE_TLS
         value: "true"
+      - key: VAPID_PUBLIC_KEY
+        sync: false
+      - key: VAPID_PRIVATE_KEY
+        sync: false
+      - key: VAPID_SUBJECT
+        value: mailto:security@nexora.local
 
 databases:
   - name: nexora-db
