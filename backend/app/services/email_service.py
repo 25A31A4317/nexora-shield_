@@ -4,7 +4,43 @@ import ssl
 from email.message import EmailMessage
 from typing import Optional, Tuple
 
+import httpx
+
 from app.config import get_settings
+
+
+def _send_via_brevo_https(
+    api_key: str,
+    from_name: str,
+    from_email: str,
+    to_email: str,
+    subject: str,
+    plain_body: str,
+    html_body: Optional[str],
+) -> Tuple[bool, Optional[str]]:
+    """Send email over HTTPS port 443 via Brevo API (bypasses Render Free Tier SMTP port blocks)."""
+    try:
+        with httpx.Client(timeout=15.0) as client:
+            resp = client.post(
+                "https://api.brevo.com/v3/smtp/email",
+                headers={
+                    "api-key": api_key,
+                    "accept": "application/json",
+                    "content-type": "application/json",
+                },
+                json={
+                    "sender": {"name": from_name or "NEXORA Protection", "email": from_email},
+                    "to": [{"email": to_email}],
+                    "subject": subject,
+                    "textContent": plain_body,
+                    "htmlContent": html_body or plain_body,
+                },
+            )
+        if resp.status_code in (200, 201, 202):
+            return True, None
+        return False, f"Email API delivery error ({resp.status_code}): {resp.text[:200]}"
+    except Exception as exc:
+        return False, f"Email API delivery error: {str(exc)}"
 
 
 def send_smtp_email(
@@ -14,17 +50,27 @@ def send_smtp_email(
     html_body: Optional[str] = None,
 ) -> Tuple[bool, Optional[str]]:
     """
-    Send a real email via configured SMTP server.
-    Never simulates or fakes delivery if SMTP settings are missing.
+    Send a real email via configured HTTPS Email API (Brevo) or SMTP server.
+    Never simulates or fakes delivery if email settings are missing.
     """
     settings = get_settings()
     if not settings.smtp_configured:
         return (
             False,
-            "SMTP email delivery is not configured. Please set SMTP_HOST, SMTP_PORT, SMTP_USERNAME, SMTP_PASSWORD, and SMTP_FROM_EMAIL in backend/.env.",
+            "Email delivery is not configured. Set BREVO_API_KEY or SMTP_* variables.",
         )
 
     from_email = settings.SMTP_FROM_EMAIL.strip() or settings.SMTP_USERNAME.strip()
+    if settings.BREVO_API_KEY.strip():
+        return _send_via_brevo_https(
+            api_key=settings.BREVO_API_KEY.strip(),
+            from_name=settings.SMTP_FROM_NAME,
+            from_email=from_email,
+            to_email=to_email,
+            subject=subject,
+            plain_body=plain_body,
+            html_body=html_body,
+        )
     msg = EmailMessage()
     msg["Subject"] = subject
     msg["From"] = f"{settings.SMTP_FROM_NAME} <{from_email}>"

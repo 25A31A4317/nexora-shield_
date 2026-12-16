@@ -41,6 +41,7 @@ class Settings(BaseSettings):
     SMTP_FROM_EMAIL: str = ""
     SMTP_FROM_NAME: str = "NEXORA Protection"
     SMTP_USE_TLS: bool = True
+    BREVO_API_KEY: str = ""
 
     # Optional LLM Enhancement
     AI_API_KEY: str = ""
@@ -71,7 +72,10 @@ class Settings(BaseSettings):
 
     @property
     def smtp_configured(self) -> bool:
-        return bool(self.SMTP_HOST.strip() and (self.SMTP_FROM_EMAIL.strip() or self.SMTP_USERNAME.strip()))
+        has_sender = bool(self.SMTP_FROM_EMAIL.strip() or self.SMTP_USERNAME.strip())
+        if self.BREVO_API_KEY.strip() and has_sender:
+            return True
+        return bool(self.SMTP_HOST.strip() and has_sender)
 
     @property
     def ai_llm_configured(self) -> bool:
