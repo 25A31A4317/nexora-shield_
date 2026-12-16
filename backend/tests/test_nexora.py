@@ -27,7 +27,11 @@ for _isolated_key in (
     "SMTP_USERNAME",
     "SMTP_PASSWORD",
     "SMTP_FROM_EMAIL",
+    "RESEND_API_KEY",
+    "RESEND_FROM_EMAIL",
+    "BREVO_API_KEY",
     "AI_API_KEY",
+    "GEMINI_API_KEY",
     "ADMIN_EMAIL",
     "ADMIN_PASSWORD",
     "VAPID_PUBLIC_KEY",
@@ -1294,3 +1298,186 @@ def test_16_recruitment_journeys_and_pdf_offer_verification():
     assert clean_data["verdict_category"] == "NO MAJOR RED FLAGS FOUND"
     assert clean_data["cross_check_notes_en"] == []
     assert "does NOT guarantee" in clean_data["disclaimer_en"]
+
+
+def test_17_resend_email_delivery_and_multilingual_assistant():
+    """
+    Verify:
+    1. Guardian invite uses Resend HTTPS API when RESEND_API_KEY is configured, returns honest 502 on Resend failure,
+       blocks self-invites (400) and duplicate Pending/Accepted invites (409).
+    2. Nexora AI Assistant auto-detects Roman Telugu, Telugu script, and English styles, differentiates intents,
+       stores reply_style/tts_lang in metadata, and integrates cleanly with GEMINI_API_KEY when configured.
+    """
+    from types import SimpleNamespace
+
+    student_email = "part12student@example.edu"
+    token, _ = register_and_login("Part12 Student", student_email)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # 1a. Self-invitation blocked (400) even before email provider check
+    with patch.dict(os.environ, {"RESEND_API_KEY": "re_test_123", "RESEND_FROM_EMAIL": "onboarding@resend.dev"}):
+        get_settings.cache_clear()
+        r_self = client.post(
+            "/api/guardian/invite",
+            json={
+                "guardian_name": "Self",
+                "guardian_email": student_email,
+                "relationship": "Other",
+                "student_consent": True,
+            },
+            headers=headers,
+        )
+        assert r_self.status_code == 400
+
+        # 1b. Resend API rejection (e.g. 403 unverified domain/recipient) surfaces honest 502 error
+        class _FakeClient:
+            def __init__(self, status_code, json_data, text=""):
+                self._status = status_code
+                self._json = json_data
+                self._text = text
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def post(self, url, **kwargs):
+                recorded_calls.append((url, kwargs))
+                return SimpleNamespace(status_code=self._status, json=lambda: self._json, text=self._text)
+
+        recorded_calls = []
+        with patch(
+            "app.services.email_service.httpx.Client",
+            return_value=_FakeClient(403, {"message": "testing_domain_restriction"}, text="testing_domain_restriction"),
+        ):
+            r_fail = client.post(
+                "/api/guardian/invite",
+                json={
+                    "guardian_name": "Ravi Parent",
+                    "guardian_email": "ravi.parent@example.com",
+                    "relationship": "Father",
+                    "student_consent": True,
+                },
+                headers=headers,
+            )
+        assert r_fail.status_code == 502
+        assert "Resend API delivery error" in r_fail.json()["detail"]
+
+        # 1c. Resend HTTPS API success (200/201) saves Pending invitation
+        recorded_calls.clear()
+        with patch(
+            "app.services.email_service.httpx.Client",
+            return_value=_FakeClient(200, {"id": "re_msg_001"}),
+        ):
+            r_ok = client.post(
+                "/api/guardian/invite",
+                json={
+                    "guardian_name": "Ravi Parent",
+                    "guardian_email": "ravi.parent@example.com",
+                    "relationship": "Father",
+                    "student_consent": True,
+                },
+                headers=headers,
+            )
+        assert r_ok.status_code == 201
+        assert len(recorded_calls) == 1
+        assert recorded_calls[0][0] == "https://api.resend.com/emails"
+        assert "Bearer re_test_123" == recorded_calls[0][1]["headers"]["Authorization"]
+
+        # 1d. Duplicate Pending invite to same guardian email blocked (409)
+        r_dup = client.post(
+            "/api/guardian/invite",
+            json={
+                "guardian_name": "Ravi Parent",
+                "guardian_email": "ravi.parent@example.com",
+                "relationship": "Father",
+                "student_consent": True,
+            },
+            headers=headers,
+        )
+        assert r_dup.status_code == 409
+    get_settings.cache_clear()
+
+    # 2a. Multilingual Assistant (fallback mode): Roman Telugu vs Telugu script vs English
+    r_roman = client.post(
+        "/api/assistant/chat",
+        json={"message": "idi fake aa real aa registration fee Rs 1500 UPI aduguthunnaru", "language": "en"},
+        headers=headers,
+    )
+    assert r_roman.status_code == 200
+    roman_data = r_roman.json()
+    assert roman_data["assistant_message"]["metadata"]["reply_style"] == "roman_telugu"
+    assert roman_data["assistant_message"]["metadata"]["tts_lang"] == "en"
+    assert ("Suspicious" in roman_data["assistant_message"]["content"]) or (
+        "High Risk" in roman_data["assistant_message"]["content"]
+    )
+    assert "Dabbulu/UPI/OTP" in roman_data["assistant_message"]["content"]
+
+    r_te = client.post(
+        "/api/assistant/chat",
+        json={"message": "నకిలీ ఇంటర్న్‌షిప్ రిజిస్ట్రేషన్ ఫీజును ఎలా గుర్తించాలి?", "language": "te"},
+        headers=headers,
+    )
+    assert r_te.status_code == 200
+    te_data = r_te.json()
+    assert te_data["assistant_message"]["metadata"]["reply_style"] == "telugu_script"
+    assert te_data["assistant_message"]["metadata"]["tts_lang"] == "te"
+    assert "నకిలీ" in te_data["assistant_message"]["content"]
+
+    r_en = client.post(
+        "/api/assistant/chat",
+        json={"message": "What is the difference between Stipend and CTC?", "language": "en"},
+        headers=headers,
+    )
+    assert r_en.status_code == 200
+    en_data = r_en.json()
+    assert en_data["assistant_message"]["metadata"]["reply_style"] == "english"
+    assert "Stipend" in en_data["assistant_message"]["content"]
+    assert en_data["assistant_message"]["content"] != roman_data["assistant_message"]["content"]
+
+    # 2b. External Gemini LLM integration via GEMINI_API_KEY
+    gemini_calls = []
+
+    class _FakeGeminiClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def post(self, url, **kwargs):
+            gemini_calls.append((url, kwargs))
+            return SimpleNamespace(
+                status_code=200,
+                json=lambda: {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {"text": "Ee offer lo UPI fee aduguthunnaru kabatti idi high-risk scam avvachu, pay cheyoddu."}
+                                ]
+                            }
+                        }
+                    ]
+                },
+            )
+
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "AIzaSyFakeTestKeyForUnitTests", "GEMINI_MODEL": "gemini-2.5-flash"}):
+        get_settings.cache_clear()
+        with patch("app.services.assistant_service.httpx.Client", return_value=_FakeGeminiClient()):
+            r_gemini = client.post(
+                "/api/assistant/chat",
+                json={"message": "bhayya ee company legit aa?", "language": "en"},
+                headers=headers,
+            )
+    get_settings.cache_clear()
+    assert r_gemini.status_code == 200
+    gem_data = r_gemini.json()
+    assert gem_data["llm_configured"] is True
+    assert gem_data["assistant_mode"] == "external_llm+grounded_context"
+    assert gem_data["assistant_message"]["metadata"]["reply_style"] == "roman_telugu"
+    assert len(gemini_calls) == 1
+    assert "generativelanguage.googleapis.com" in gemini_calls[0][0]
+    assert "Roman Telugu" in gemini_calls[0][1]["json"]["system_instruction"]["parts"][0]["text"]
+

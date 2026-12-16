@@ -80,10 +80,33 @@ def invite_guardian(
 
     settings = get_settings()
     if not settings.smtp_configured:
-        log_integration_event(db, "smtp", "error", "Guardian invitation blocked: SMTP is not configured.")
+        log_integration_event(db, "smtp", "error", "Guardian invitation blocked: Email delivery is not configured.")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Guardian invitation email could not be sent because SMTP email delivery is not configured on this server.",
+            detail="Guardian invitation email could not be sent because email delivery is not configured on this server.",
+        )
+
+    target_email = payload.guardian_email.strip().lower()
+    if target_email == current_user.email.strip().lower():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="You cannot invite your own account email as a guardian.",
+        )
+
+    _refresh_expired_guardians(db, current_user.id)
+    duplicate = (
+        db.query(GuardianConnection)
+        .filter(
+            GuardianConnection.user_id == current_user.id,
+            GuardianConnection.guardian_email == target_email,
+            GuardianConnection.status.in_(["Pending", "Accepted"]),
+        )
+        .first()
+    )
+    if duplicate:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"This guardian email already has a {duplicate.status} connection. Use Resend or Disconnect instead.",
         )
 
     raw_token = generate_secure_token(32)
@@ -91,7 +114,7 @@ def invite_guardian(
     accept_url = f"{settings.FRONTEND_URL.rstrip('/')}/guardian/accept?token={raw_token}"
 
     sent, err = send_guardian_invitation_email(
-        guardian_email=payload.guardian_email.strip().lower(),
+        guardian_email=target_email,
         guardian_name=payload.guardian_name.strip(),
         student_name=current_user.full_name,
         relationship=payload.relationship.strip(),
@@ -108,7 +131,7 @@ def invite_guardian(
     connection = GuardianConnection(
         user_id=current_user.id,
         guardian_name=payload.guardian_name.strip(),
-        guardian_email=payload.guardian_email.strip().lower(),
+        guardian_email=target_email,
         relationship_label=payload.relationship.strip(),
         student_consent=True,
         status="Pending",

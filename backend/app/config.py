@@ -33,7 +33,7 @@ class Settings(BaseSettings):
     GMAIL_PUBSUB_VERIFICATION_TOKEN: str = ""
     GMAIL_SYNC_INTERVAL_SECONDS: int = 120
 
-    # SMTP Email Delivery
+    # Email Delivery (Resend / Brevo HTTPS API for cloud, or SMTP for local/VPS)
     SMTP_HOST: str = ""
     SMTP_PORT: int = 587
     SMTP_USERNAME: str = ""
@@ -42,11 +42,15 @@ class Settings(BaseSettings):
     SMTP_FROM_NAME: str = "NEXORA Protection"
     SMTP_USE_TLS: bool = True
     BREVO_API_KEY: str = ""
+    RESEND_API_KEY: str = ""
+    RESEND_FROM_EMAIL: str = ""
 
-    # Optional LLM Enhancement
+    # External Conversational AI / LLM (Groq / OpenAI / OpenRouter / Gemini)
     AI_API_KEY: str = ""
     AI_API_BASE_URL: str = "https://api.openai.com/v1"
     AI_MODEL: str = "gpt-4o-mini"
+    GEMINI_API_KEY: str = ""
+    GEMINI_MODEL: str = "gemini-2.5-flash"
 
     # Optional Admin bootstrap
     ADMIN_EMAIL: str = ""
@@ -73,13 +77,15 @@ class Settings(BaseSettings):
     @property
     def smtp_configured(self) -> bool:
         has_sender = bool(self.SMTP_FROM_EMAIL.strip() or self.SMTP_USERNAME.strip())
+        if self.RESEND_API_KEY.strip() and (self.RESEND_FROM_EMAIL.strip() or has_sender):
+            return True
         if self.BREVO_API_KEY.strip() and has_sender:
             return True
         return bool(self.SMTP_HOST.strip() and has_sender)
 
     @property
     def ai_llm_configured(self) -> bool:
-        return bool(self.AI_API_KEY.strip())
+        return bool(self.AI_API_KEY.strip() or self.GEMINI_API_KEY.strip())
 
     @property
     def web_push_configured(self) -> bool:

@@ -15,7 +15,142 @@ from app.models.models import (
     StudentProfile,
     User,
 )
+from app.services.ai_analyzer import analyze_recruitment_email
 from app.services.gmail_service import compute_scanner_status
+
+ROMAN_TELUGU_MARKERS = {
+    "naku",
+    "naaku",
+    "nenu",
+    "nuvvu",
+    "manam",
+    "meeku",
+    "mee",
+    "mana",
+    "ela",
+    "enduku",
+    "endhuku",
+    "emati",
+    "emiti",
+    "entha",
+    "ekkada",
+    "eppudu",
+    "cheppu",
+    "cheppava",
+    "cheppandi",
+    "cheyyali",
+    "cheyali",
+    "kavali",
+    "kaavali",
+    "undi",
+    "vundi",
+    "undha",
+    "vundha",
+    "ledu",
+    "ledhu",
+    "avvuthundha",
+    "avuthundi",
+    "vasthundi",
+    "vastundha",
+    "dabbulu",
+    "paisalu",
+    "ardham",
+    "chudu",
+    "chupinchu",
+    "teliyadu",
+    "kadha",
+    "antey",
+    "ayithe",
+    "mariyu",
+    "kosam",
+    "gurinchi",
+    "idhi",
+    "tarvatha",
+    "ippudu",
+    "pampanu",
+    "raledu",
+    "vellali",
+    "namaskaram",
+    "bagunnava",
+    "vadhu",
+    "vaddhu",
+    "avunu",
+    "kani",
+    "leka",
+    "oka",
+    "okka",
+    "evaru",
+    "edhi",
+    "enni",
+    "motham",
+    "koncham",
+    "idi",
+    "adi",
+    "adhi",
+    "aduguthunnaru",
+    "aduguthundi",
+    "adigaru",
+    "adigithe",
+    "bhayya",
+    "anna",
+    "chala",
+    "unnai",
+    "vunnai",
+    "unna",
+    "vundhi",
+    "undhi",
+    "kabatti",
+    "asalu",
+    "malli",
+    "inka",
+    "prathi",
+    "evarina",
+    "lekapothey",
+    "avvutundhi",
+    "avuthundha",
+    "vastundhi",
+    "cheyyavacha",
+    "cheyochu",
+    "chesanu",
+    "chesaru",
+    "pettali",
+    "pampali",
+    "pampandi",
+    "velladha",
+    "telusa",
+    "kadu",
+    "kadhu",
+    "ayindhi",
+    "ayyindhi",
+    "nammavacha",
+    "nijama",
+    "nijam",
+    "cheyyoddu",
+    "cheyoddu",
+}
+
+ROMAN_TELUGU_STRONG_PATTERNS = re.compile(
+    r"(thunnaru|tunnaru|thunnanu|tunnanu|thundha|tundha|vuthundi|avuthundi|cheyyali|cheppava|cheppandi|aduguth|nammavacha)"
+)
+
+
+def detect_reply_style(message: str, ui_language: str = "en") -> str:
+    """
+    Detect whether the user's message is in Telugu script, Roman Telugu, or English.
+    Returns: 'telugu_script' | 'roman_telugu' | 'english'
+    """
+    if re.search(r"[\u0c00-\u0c7f]", message):
+        return "telugu_script"
+
+    lowered = message.lower()
+    tokens = re.findall(r"[a-z]+", lowered)
+    hits = sum(1 for tok in tokens if tok in ROMAN_TELUGU_MARKERS)
+    if hits >= 2 or (hits == 1 and len(tokens) <= 5) or ROMAN_TELUGU_STRONG_PATTERNS.search(lowered):
+        return "roman_telugu"
+
+    if not tokens and ui_language == "te":
+        return "telugu_script"
+    return "english"
 
 
 def build_student_context(db: Session, user: User) -> Dict[str, Any]:
@@ -34,7 +169,7 @@ def build_student_context(db: Session, user: User) -> Dict[str, Any]:
         db.query(ScanResultAlert)
         .filter(ScanResultAlert.user_id == user.id)
         .order_by(ScanResultAlert.detected_at.desc())
-        .limit(12)
+        .limit(15)
         .all()
     )
     unread_notifs = (
@@ -61,7 +196,7 @@ def build_student_context(db: Session, user: User) -> Dict[str, Any]:
     low_risk = [a for a in alerts if a.risk_category == "No Major Red Flags Found"]
 
     serialized_alerts = []
-    for a in alerts[:6]:
+    for a in alerts[:8]:
         serialized_alerts.append(
             {
                 "id": a.id,
@@ -116,46 +251,102 @@ def build_student_context(db: Session, user: User) -> Dict[str, Any]:
     }
 
 
-def _call_external_llm(
-    message: str,
-    history: List[AssistantMessage],
-    context: Dict[str, Any],
-    language: str,
-) -> Optional[str]:
-    settings = get_settings()
-    if not settings.ai_llm_configured:
-        return None
+def _build_llm_system_prompt(context: Dict[str, Any], reply_style: str) -> str:
+    if reply_style == "telugu_script":
+        style_rule = (
+            "The user is writing in Telugu script (తెలుగు). "
+            "Respond naturally, clearly, and politely in Telugu script."
+        )
+    elif reply_style == "roman_telugu":
+        style_rule = (
+            "The user is writing in Roman Telugu (Telugu written using English letters, e.g. 'idi fake aa', 'ela cheyyali'). "
+            "Respond naturally in friendly, clear Roman Telugu matching their conversational style!"
+        )
+    else:
+        style_rule = (
+            "The user is writing in English. Respond clearly, helpfully, and conversationally in English."
+        )
 
-    lang_instruction = (
-        "Respond strictly in clear, polite Telugu (తెలుగు) suitable for college students."
-        if language == "te"
-        else "Respond clearly, concisely, and helpfully in English for a college student."
-    )
-    system_prompt = (
-        "You are NEXORA AI Assistant, a cybersecurity and student internship safety advisor inside the NEXORA platform. "
-        f"{lang_instruction} "
-        "Rules: "
-        "1. Ground every statement about the student's account, Gmail status, alerts, risk scores, and companies ONLY in the verified JSON context below. "
-        "2. Never invent email scan results, security alerts, or company verifications. Never declare any offer 100% genuine without official portal checks. "
-        "3. Never expose or request OAuth tokens, passwords, or private credentials. "
-        "4. Give practical scam-protection guidance for students.\n\n"
+    return (
+        "You are NEXORA AI Assistant, an intelligent cybersecurity, internship safety, and student career assistant inside NEXORA. "
+        f"{style_rule}\n\n"
+        "Strict Security & Accuracy Rules:\n"
+        "1. Answer the user's specific question directly like ChatGPT — never give a generic canned template.\n"
+        "2. Ground all statements about the student's scanned emails, risk scores, Gmail scanner status, Guardian status, and academic profile strictly in VERIFIED_STUDENT_CONTEXT below.\n"
+        "3. Never invent email scan results, company verification results, or alerts. Never declare an unverified offer 100% genuine.\n"
+        "4. Never expose or ask for OAuth tokens, passwords, OTPs, or banking credentials.\n\n"
         f"VERIFIED_STUDENT_CONTEXT:\n{json.dumps(context, ensure_ascii=False)}"
     )
 
+
+def _call_gemini_api(
+    api_key: str,
+    model_name: str,
+    system_prompt: str,
+    history: List[AssistantMessage],
+    message: str,
+) -> Optional[str]:
+    contents = []
+    for h in history[-10:]:
+        role = "model" if h.role == "assistant" else "user"
+        contents.append({"role": role, "parts": [{"text": h.content}]})
+    contents.append({"role": "user", "parts": [{"text": message}]})
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+    try:
+        with httpx.Client(timeout=25.0) as client:
+            resp = client.post(
+                url,
+                headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                json={
+                    "system_instruction": {"parts": [{"text": system_prompt}]},
+                    "contents": contents,
+                    "generationConfig": {"temperature": 0.4, "maxOutputTokens": 900},
+                },
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                candidates = data.get("candidates") or []
+                if candidates:
+                    parts = (candidates[0].get("content") or {}).get("parts") or []
+                    text = "".join(p.get("text", "") for p in parts).strip()
+                    if text:
+                        return text
+    except Exception:
+        return None
+    return None
+
+
+def _call_openai_compat_api(
+    api_key: str,
+    base_url: str,
+    model_name: str,
+    system_prompt: str,
+    history: List[AssistantMessage],
+    message: str,
+) -> Optional[str]:
+    # Auto-detect Groq key if base_url was left as default OpenAI
+    effective_base = base_url.rstrip("/")
+    effective_model = model_name
+    if api_key.startswith("gsk_") and "api.openai.com" in effective_base:
+        effective_base = "https://api.groq.com/openai/v1"
+        if effective_model == "gpt-4o-mini":
+            effective_model = "llama-3.3-70b-versatile"
+
     chat_messages = [{"role": "system", "content": system_prompt}]
-    for h in history[-8:]:
+    for h in history[-10:]:
         chat_messages.append({"role": h.role, "content": h.content})
     chat_messages.append({"role": "user", "content": message})
 
     try:
-        with httpx.Client(timeout=20.0) as client:
+        with httpx.Client(timeout=25.0) as client:
             resp = client.post(
-                f"{settings.AI_API_BASE_URL.rstrip('/')}/chat/completions",
-                headers={"Authorization": f"Bearer {settings.AI_API_KEY}"},
+                f"{effective_base}/chat/completions",
+                headers={"Authorization": f"Bearer {api_key}"},
                 json={
-                    "model": settings.AI_MODEL,
+                    "model": effective_model,
                     "messages": chat_messages,
-                    "temperature": 0.3,
+                    "temperature": 0.4,
                 },
             )
             if resp.status_code == 200:
@@ -167,187 +358,263 @@ def _call_external_llm(
     return None
 
 
-def _rule_based_assistant_reply(message: str, context: Dict[str, Any], language: str) -> str:
+def _call_external_llm(
+    message: str,
+    history: List[AssistantMessage],
+    context: Dict[str, Any],
+    reply_style: str,
+) -> Optional[str]:
+    settings = get_settings()
+    if not settings.ai_llm_configured:
+        return None
+
+    system_prompt = _build_llm_system_prompt(context, reply_style)
+    gemini_key = settings.GEMINI_API_KEY.strip()
+    ai_key = settings.AI_API_KEY.strip()
+
+    if gemini_key:
+        reply = _call_gemini_api(
+            api_key=gemini_key,
+            model_name=settings.GEMINI_MODEL.strip() or "gemini-2.5-flash",
+            system_prompt=system_prompt,
+            history=history,
+            message=message,
+        )
+        if reply:
+            return reply
+
+    if ai_key.startswith("AIza"):
+        reply = _call_gemini_api(
+            api_key=ai_key,
+            model_name=settings.GEMINI_MODEL.strip() or "gemini-2.5-flash",
+            system_prompt=system_prompt,
+            history=history,
+            message=message,
+        )
+        if reply:
+            return reply
+
+    if ai_key:
+        return _call_openai_compat_api(
+            api_key=ai_key,
+            base_url=settings.AI_API_BASE_URL,
+            model_name=settings.AI_MODEL,
+            system_prompt=system_prompt,
+            history=history,
+            message=message,
+        )
+
+    return None
+
+
+def _tr(style: str, en: str, te_script: str, roman_te: str) -> str:
+    if style == "telugu_script":
+        return te_script
+    if style == "roman_telugu":
+        return roman_te
+    return en
+
+
+def _find_matching_alert(message: str, alerts: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    words = [w for w in re.findall(r"[a-z0-9]{3,}", message.lower()) if w not in {"the", "and", "for", "this", "that", "about", "email", "offer", "alert", "fake", "real", "check", "explain", "gurinchi", "cheppu"}]
+    for a in alerts:
+        hay = f"{a['claimed_company']} {a['subject']} {a['sender_email']}".lower()
+        if any(w in hay for w in words):
+            return a
+    return None
+
+
+def _looks_like_offer_scenario(q: str) -> bool:
+    signals = (
+        "pay",
+        "fee",
+        "upi",
+        "gpay",
+        "phonepe",
+        "otp",
+        "stipend",
+        "deposit",
+        "rs",
+        "inr",
+        "₹",
+        "whatsapp",
+        "telegram",
+        "selected",
+        "offer letter",
+        "dabbulu",
+        "paisalu",
+        "aduguthunnaru",
+        "pampanu",
+        "fake aa",
+        "fake ah",
+        "real aa",
+        "real ah",
+    )
+    hits = sum(1 for s in signals if s in q)
+    return hits >= 2 or ("aduguthunnaru" in q)
+
+
+def _smart_grounded_reply(
+    message: str,
+    context: Dict[str, Any],
+    style: str,
+) -> str:
     q = message.lower().strip()
-    te = language == "te"
     student = context["student"]
     scanner = context["scanner"]
     guardian = context["guardian"]
     stats = context["stats"]
     alerts = context["recent_alerts"]
 
-    # 1. User asking about their specific alerts, risk scores, or scanned emails
-    if any(
-        kw in q
-        for kw in (
-            "alert",
-            "score",
-            "scan",
-            "my email",
-            "latest",
-            "high risk",
-            "unsafe",
-            "fake",
-            "suspicious",
-            "flagged",
-            "offer",
-            "ఇమెయిల్",
-            "హెచ్చరిక",
-            "స్కోరు",
-            "నకిలీ",
+    # 1. Greetings / conversational openers
+    if re.fullmatch(r"(hi|hello|hey|hii+|namaste|namaskaram|good morning|good evening|good afternoon|bagunnava|how are you|thanks|thank you|ok|okay|sare)[!.? ]*", q):
+        if any(k in q for k in ("thanks", "thank")):
+            return _tr(
+                style,
+                f"You're welcome, {student['full_name']}! Let me know whenever you want to check an internship offer or alert.",
+                f"ధన్యవాదాలు {student['full_name']}! ఏదైనా ఇంటర్న్‌షిప్ ఆఫర్ లేదా హెచ్చరిక గురించి సందేహం ఉంటే ఎప్పుడైనా అడగండి.",
+                f"Welcome {student['full_name']}! Emaina internship offer leka email alert check cheyalante eppudaina adagandi.",
+            )
+        return _tr(
+            style,
+            f"Hi {student['full_name']}! How can I help you today? You can ask about your {stats['total_alerts']} scanned alert(s), paste details of a suspicious message to evaluate, or ask about internship terms.",
+            f"నమస్కారం {student['full_name']}! ఈరోజు నేను మీకు ఎలా సహాయం చేయగలను? మీ {stats['total_alerts']} స్కాన్ చేసిన హెచ్చరికలు, అనుమానాస్పద ఆఫర్ వివరాలు లేదా ఇంటర్న్‌షిప్ పదాల గురించి అడగండి.",
+            f"Hi {student['full_name']}! Ela sahayam cheyali? Mee {stats['total_alerts']} scanned alerts gurinchi, leda oka suspicious internship offer message gurinchi direct ga adagandi.",
         )
-    ):
+
+    # 2. Specific company or alert match in user's own DB
+    matched_alert = _find_matching_alert(message, alerts)
+    if matched_alert and any(k in q for k in ("alert", "fake", "real", "safe", "why", "explain", "score", "status", "check", "aa", "ah", "gurinchi", "ఎందుకు", "వివరించు")):
+        reasons = matched_alert["reasons_te"] if style == "telugu_script" else matched_alert["reasons_en"]
+        action = matched_alert["recommended_action_te"] if style == "telugu_script" else matched_alert["recommended_action_en"]
+        bullets = "\n".join(f"- {r}" for r in reasons[:4])
+        return _tr(
+            style,
+            f"From your scanned inbox, here is what NEXORA found for **{matched_alert['subject']}** ({matched_alert['claimed_company']}):\n"
+            f"- Verdict: **{matched_alert['risk_category']}** ({matched_alert['risk_score']}/100)\n"
+            f"- Sender: {matched_alert['sender_email'] or 'N/A'} (Company verification: {matched_alert['company_verification_status']})\n\n"
+            f"Reasons:\n{bullets}\n\nNext step: {action}",
+            f"మీ ఇన్‌బాక్స్‌లో స్కాన్ చేసిన **{matched_alert['subject']}** ({matched_alert['claimed_company']}) వివరాలు:\n"
+            f"- స్థితి: **{matched_alert['risk_category']}** ({matched_alert['risk_score']}/100)\n"
+            f"- పంపినవారు: {matched_alert['sender_email'] or 'N/A'} (కంపెనీ తనిఖీ: {matched_alert['company_verification_status']})\n\n"
+            f"కారణాలు:\n{bullets}\n\nతదుపరి చర్య: {action}",
+            f"Mee scanned inbox lo **{matched_alert['subject']}** ({matched_alert['claimed_company']}) details idigo:\n"
+            f"- Result: **{matched_alert['risk_category']}** ({matched_alert['risk_score']}/100)\n"
+            f"- Sender: {matched_alert['sender_email'] or 'N/A'} (Company check: {matched_alert['company_verification_status']})\n\n"
+            f"Reasons:\n{bullets}\n\nCheyalsina step: {action}",
+        )
+
+    # 3. Hypothetical offer scenario described by the user in chat
+    if _looks_like_offer_scenario(q):
+        sim = analyze_recruitment_email(
+            subject="User Chat Offer Question",
+            sender_name="",
+            sender_email="",
+            body=message,
+            perform_network_checks=False,
+        )
+        reasons = sim.reasons_te if style == "telugu_script" else sim.reasons_en
+        bullets = "\n".join(f"- {r}" for r in reasons[:4])
+        return _tr(
+            style,
+            f"Based strictly on what you described in chat (not an inbox scan): Risk Assessment = **{sim.risk_category}** ({sim.risk_score}/100).\n\n"
+            f"Signals spotted:\n{bullets}\n\nAdvice: {sim.recommended_action_en}",
+            f"మీరు చాట్‌లో వివరించిన సమాచారం ఆధారంగా అంచనా (ఇది ఇన్‌బాక్స్ స్కాన్ కాదు): **{sim.risk_category}** ({sim.risk_score}/100).\n\n"
+            f"గుర్తించిన సంకేతాలు:\n{bullets}\n\nసూచన: {sim.recommended_action_te}",
+            f"Meeru chat lo cheppina details prakaram (idi inbox scan kadhu, mee message analysis): **{sim.risk_category}** ({sim.risk_score}/100).\n\n"
+            f"Kanipinchina signs:\n{bullets}\n\nAdvice: Dabbulu/UPI/OTP eppudu ivvoddu — official company careers page lo check chesaka matrame proceed avvandi.",
+        )
+
+    # 4. General Alerts / Latest Risk summary
+    if any(k in q for k in ("alert", "score", "latest", "high risk", "unsafe", "scanned", "my email", "హెచ్చరిక", "స్కోరు", "ఇమెయిల్")):
         if not alerts:
-            if te:
-                return (
-                    f"మీ ఖాతాలో ప్రస్తుతం స్కాన్ చేసిన ఉద్యోగ/ఇంటర్న్‌షిప్ హెచ్చరికలు లేవు "
-                    f"(Gmail స్థితి: {scanner['status']}).\n\n"
-                    "Email & Internship Offers పేజీలో మీ Gmail కనెక్ట్ చేసి ఉంటే, కొత్త రిక్రూట్‌మెంట్ ఇమెయిల్‌లు వచ్చినప్పుడు NEXORA వాటంతట అవే విశ్లేషిస్తుంది. "
-                    "నేను ఏ ఇమెయిల్‌నూ స్వయంగా ఊహించి ఫలితం చూపించను."
-                )
-            return (
-                f"There are currently 0 scanned recruitment alerts saved for your account "
-                f"(Gmail scanner status: {scanner['status']}).\n\n"
-                "Once your authorized Gmail receives recruitment emails under Email & Internship Offers, NEXORA will automatically inspect them and show their real risk score (0–100) and warning reasons here."
+            return _tr(
+                style,
+                f"You have 0 scanned recruitment alerts right now (Gmail scanner status: {scanner['status']}). Once recruitment emails arrive in your connected Gmail, NEXORA will analyze them automatically.",
+                f"మీ ఖాతాలో ప్రస్తుతం స్కాన్ చేసిన నియామక హెచ్చరికలు లేవు (Gmail స్థితి: {scanner['status']}). మీ కనెక్ట్ అయిన Gmail కు ఉద్యోగ ఇమెయిల్స్ వచ్చినప్పుడు NEXORA వాటంతట అవే విశ్లేషిస్తుంది.",
+                f"Mee account lo ippatiki 0 scanned alerts unnai (Gmail status: {scanner['status']}). Connected Gmail Inbox ki internship/job mails vachinappudu NEXORA automatic ga check chesthundi.",
             )
-
-        top_alert = next((a for a in alerts if a["risk_category"] == "High Risk"), alerts[0])
-        reasons = top_alert["reasons_te"] if te else top_alert["reasons_en"]
-        action = top_alert["recommended_action_te"] if te else top_alert["recommended_action_en"]
-        reasons_bullets = "\n".join(f"- {r}" for r in reasons[:4])
-
-        if te:
-            return (
-                f"మీ ఖాతాలో మొత్తం {stats['total_alerts']} స్కాన్ ఫలితాలు ఉన్నాయి "
-                f"(High Risk: {stats['high_risk']}, Suspicious/Verify: {stats['suspicious_or_verify']}, Low Risk: {stats['low_risk']}).\n\n"
-                f"ప్రస్తుత ముఖ్య హెచ్చరిక:\n"
-                f"- విషయం: {top_alert['subject']}\n"
-                f"- కంపెనీ / పంపినవారు: {top_alert['claimed_company']} ({top_alert['sender_email'] or 'N/A'})\n"
-                f"- ప్రమాద స్థితి: {top_alert['risk_category']} ({top_alert['risk_score']}/100)\n"
-                f"- కంపెనీ ధృవీకరణ: {top_alert['company_verification_status']}\n\n"
-                f"కారణాలు:\n{reasons_bullets}\n\n"
-                f"సిఫార్సు చేసిన చర్య: {action}"
-            )
-        return (
-            f"You currently have {stats['total_alerts']} scanned recruitment alert(s) "
-            f"(High Risk: {stats['high_risk']}, Suspicious/Verify: {stats['suspicious_or_verify']}, Low Risk: {stats['low_risk']}).\n\n"
-            f"Most relevant alert from your inbox:\n"
-            f"- Subject: {top_alert['subject']}\n"
-            f"- Sender / Claimed Company: {top_alert['claimed_company']} ({top_alert['sender_email'] or 'N/A'})\n"
-            f"- Risk Level: {top_alert['risk_category']} ({top_alert['risk_score']}/100)\n"
-            f"- Company Verification: {top_alert['company_verification_status']}\n\n"
-            f"Detected Reasons:\n{reasons_bullets}\n\n"
-            f"Recommended Next Action: {action}"
+        top = next((a for a in alerts if a["risk_category"] == "High Risk"), alerts[0])
+        reasons = top["reasons_te"] if style == "telugu_script" else top["reasons_en"]
+        bullets = "\n".join(f"- {r}" for r in reasons[:3])
+        return _tr(
+            style,
+            f"You have **{stats['total_alerts']}** scanned alert(s) (High Risk: {stats['high_risk']}, Verify: {stats['suspicious_or_verify']}, Low Risk: {stats['low_risk']}).\n\n"
+            f"Most urgent alert: **{top['subject']}** ({top['claimed_company']}) — **{top['risk_category']} ({top['risk_score']}/100)**\n{bullets}",
+            f"మీ ఖాతాలో మొత్తం **{stats['total_alerts']}** స్కాన్ ఫలితాలు ఉన్నాయి (High Risk: {stats['high_risk']}, Verify: {stats['suspicious_or_verify']}, Low Risk: {stats['low_risk']}).\n\n"
+            f"ముఖ్యమైన హెచ్చరిక: **{top['subject']}** ({top['claimed_company']}) — **{top['risk_category']} ({top['risk_score']}/100)**\n{bullets}",
+            f"Mee account lo total **{stats['total_alerts']}** scanned alerts unnai (High Risk: {stats['high_risk']}, Verify: {stats['suspicious_or_verify']}, Low Risk: {stats['low_risk']}).\n\n"
+            f"Latest/Top alert: **{top['subject']}** ({top['claimed_company']}) — **{top['risk_category']} ({top['risk_score']}/100)**\n{bullets}",
         )
 
-    # 2. Dashboard, Gmail status, or Guardian status help
-    if any(
-        kw in q
-        for kw in (
-            "dashboard",
-            "status",
-            "gmail",
-            "guardian",
-            "protection",
-            "profile",
-            "notification",
-            "డాష్",
-            "గార్డియన్",
-            "స్థితి",
+    # 5. Stipend vs CTC specific question
+    if "stipend" in q or "ctc" in q or "స్టైపెండ్" in q:
+        return _tr(
+            style,
+            "**Stipend vs CTC:**\n- **Stipend** is a fixed monthly allowance paid during an internship (usually ₹5,000–₹40,000/month in India; beware of unrealistic ₹80k+ zero-interview promises).\n"
+            "- **CTC (Cost to Company)** is the total annual full-time salary package before PF, insurance, and tax deductions (so monthly in-hand pay is lower than CTC ÷ 12).",
+            "**Stipend మరియు CTC మధ్య తేడా:**\n- **Stipend:** ఇంటర్న్‌షిప్ సమయంలో ప్రతి నెల ఇచ్చే భత్యం.\n- **CTC (Cost to Company):** పూర్తిస్థాయి ఉద్యోగంలో మొత్తం వార్షిక ప్యాకేజీ (ఇందులో PF, పన్నులు ఉంటాయి కాబట్టి చేతికి వచ్చే జీతం కొంచెం తక్కువ ఉంటుంది).",
+            "**Stipend vs CTC simple difference:**\n- **Stipend:** Internship chesthunappudu prathi month icche monthly allowance.\n- **CTC (Cost to Company):** Full-time job lo total yearly package (taxes & PF cut ayyaka in-hand salary vasthundi).",
         )
-    ):
-        gmail_text = scanner["gmail_address"] or ("కనెక్ట్ కాలేదు" if te else "Not connected")
-        if te:
-            return (
-                f"{student['full_name']} గారి ప్రస్తుత NEXORA రక్షణ స్థితి:\n"
-                f"- Gmail స్కానర్ స్థితి: {scanner['status']} ({gmail_text})\n"
-                f"- గుర్తించిన మొత్తం హెచ్చరికలు: {stats['total_alerts']} (చదవని నోటిఫికేషన్లు: {stats['unread_notifications']})\n"
-                f"- గార్డియన్ స్థితి: {guardian['status']}"
-                + (f" ({guardian['guardian_name']})" if guardian["guardian_name"] else "")
-                + "\n\nమీరు Dashboard లోని రిస్క్ చార్ట్ మరియు గార్డియన్ ప్యానెల్‌ను, లేదా Email & Internship Offers లోని స్కాన్ వివరాలను పరిశీలించవచ్చు."
-            )
-        return (
-            f"Here is your live NEXORA protection overview, {student['full_name']}:\n"
-            f"- Gmail Scanner: {scanner['status']} ({gmail_text})\n"
-            f"- Recruitment Alerts Detected: {stats['total_alerts']} (Unread notifications: {stats['unread_notifications']})\n"
-            f"- Guardian Protection: {guardian['status']}"
+
+    # 6. Registration fee / spot fake internship
+    if any(k in q for k in ("fee", "deposit", "spot", "identify", "scam", "fraud", "మోసం", "ఫీజు", "నకిలీ")):
+        return _tr(
+            style,
+            "**How to Spot Fake Internship Fees & Scams:**\n1. Genuine employers **never** ask for registration, training, laptop, or security fees (especially via UPI/QR).\n"
+            "2. Watch for personal `@gmail.com` senders claiming to be major brands (e.g. TCS/Infosys).\n3. Never share OTPs, bank PINs, or click shortened links under '2-hour deadline' pressure.\n4. You can also upload any PDF offer letter under **Email & Internship Offers → Check Offer Letter PDF**.",
+            "**నకిలీ ఇంటర్న్‌షిప్‌ను ఎలా గుర్తించాలి:**\n1. నిజమైన కంపెనీలు రిజిస్ట్రేషన్, ట్రైనింగ్ లేదా సెక్యూరిటీ ఫీజులు (ముఖ్యంగా UPI/QR) ఎప్పుడూ అడగవు.\n"
+            "2. ప్రముఖ కంపెనీ పేరుతో `@gmail.com` నుండి వస్తే అనుమానించండి.\n3. అత్యవసర ఒత్తిడిలో OTP లేదా బ్యాంక్ వివరాలు పంచుకోవద్దు. **Email & Internship Offers** లో PDF ఆఫర్ లెటర్ కూడా తనిఖీ చేయవచ్చు.",
+            "**Fake internship ni easy ga ela gurthinchali:**\n1. Real companies registration, training, laptop, or security fee ani **eppudu dabbulu (UPI/QR) adagavu**.\n"
+            "2. Pedda company peru cheppi `@gmail.com` nundi offer vasthe adi danger sign.\n3. Urgent 2-hour deadline petti OTP/bank details adigithe respond avvoddu. Meeru PDF offer letter kuda **Email & Internship Offers** lo upload chesi check cheyochu.",
+        )
+
+    # 7. Dashboard / Gmail / Guardian / Notification status
+    if any(k in q for k in ("dashboard", "status", "gmail", "guardian", "notification", "push", "డాష్", "గార్డియన్", "స్థితి")):
+        g_addr = scanner["gmail_address"] or "Not connected"
+        return _tr(
+            style,
+            f"Live NEXORA status for **{student['full_name']}**:\n"
+            f"- Gmail Protection: **{scanner['status']}** ({g_addr})\n"
+            f"- Guardian Protection: **{guardian['status']}**"
             + (f" ({guardian['guardian_name']})" if guardian["guardian_name"] else "")
-            + "\n\nYou can pause/sync Gmail under Email & Internship Offers, update academic info under Student Details, or manage Guardian alerts directly from your Dashboard."
+            + f"\n- Unread Notifications: **{stats['unread_notifications']}**",
+            f"**{student['full_name']}** ప్రస్తుత NEXORA స్థితి:\n"
+            f"- Gmail రక్షణ: **{scanner['status']}** ({g_addr})\n"
+            f"- గార్డియన్ రక్షణ: **{guardian['status']}**"
+            + (f" ({guardian['guardian_name']})" if guardian["guardian_name"] else "")
+            + f"\n- చదవని నోటిఫికేషన్లు: **{stats['unread_notifications']}**",
+            f"**{student['full_name']}** live NEXORA status idigo:\n"
+            f"- Gmail Scanner: **{scanner['status']}** ({g_addr})\n"
+            f"- Guardian Protection: **{guardian['status']}**"
+            + (f" ({guardian['guardian_name']})" if guardian["guardian_name"] else "")
+            + f"\n- Unread Notifications: **{stats['unread_notifications']}**",
         )
 
-    # 3. Explaining internship / recruitment terms (stipend, CTC, NDA, fee fraud, domain mismatch)
-    if any(
-        kw in q
-        for kw in (
-            "stipend",
-            "ctc",
-            "nda",
-            "fee",
-            "deposit",
-            "registration",
-            "upi",
-            "otp",
-            "domain",
-            "verify",
-            "genuine",
-            "spot",
-            "scam",
-            "term",
-            "స్టైపెండ్",
-            "ఫీజు",
-            "మోసం",
-        )
-    ):
-        if te:
-            return (
-                "ఇంటర్న్‌షిప్ & ఉద్యోగ ఆఫర్లలో ముఖ్యమైన పదాలు మరియు జాగ్రత్తలు:\n"
-                "1. రిజిస్ట్రేషన్ / ట్రైనింగ్ / సెక్యూరిటీ ఫీజు: నిజమైన కంపెనీలు ఇంటర్న్‌షిప్ లేదా ఉద్యోగం ఇవ్వడానికి ఎప్పుడూ ముందస్తు డబ్బు, UPI/QR చెల్లింపు లేదా డిపాజిట్ అడగవు.\n"
-                "2. Stipend vs CTC: Stipend అంటే ఇంటర్న్‌షిప్ సమయంలో ప్రతి నెల వచ్చే భత్యం. CTC (Cost to Company) అంటే పూర్తిస్థాయి ఉద్యోగంలో మొత్తం వార్షిక ప్యాకేజీ (ఇందులో పన్నులు, PF కూడా ఉంటాయి).\n"
-                "3. డొమైన్ తేడా (Domain Mismatch): ప్రముఖ కంపెనీ పేరుతో `@gmail.com` లేదా `@yahoo.com` నుండి ఆఫర్ వస్తే అది మోసం అయ్యే అవకాశం ఎక్కువ.\n"
-                "4. OTP & బ్యాంకింగ్ వివరాలు: ఏ HR టీమ్ కూడా OTP, ATM PIN లేదా నెట్ బ్యాంకింగ్ పాస్‌వర్డ్ అడగదు.\n\n"
-                "ధృవీకరణ చిట్కా: ఎల్లప్పుడూ కంపెనీ అధికారిక కెరీర్స్ వెబ్‌సైట్ లేదా మీ కళాశాల ప్లేస్‌మెంట్ సెల్ ద్వారా నిర్ధారించుకోండి."
-            )
-        return (
-            "Key Internship Terms & Scam Red Flags Every Student Should Know:\n"
-            "1. Registration / Training / Security Fees: Legitimate employers do NOT charge candidates money, laptop deposits, or UPI/QR fees to issue an offer letter.\n"
-            "2. Stipend vs CTC: A Stipend is monthly support paid during an internship; CTC (Cost to Company) is an annual full-time package before deductions.\n"
-            "3. Domain Mismatch: An offer claiming to be from a known company but arriving from `@gmail.com` or an unrelated domain is a major warning sign.\n"
-            "4. OTP / Bank Credentials: Never share OTPs, UPI PINs, CVV, or bank passwords for 'verification'.\n\n"
-            "Golden Rule: Even if an email looks clean, verify it directly on the company's official careers website or with your college placement cell."
+    # 8. Student Profile / Resume / Skills / Career guidance
+    if any(k in q for k in ("resume", "skill", "profile", "college", "course", "career", "cv")):
+        skills_text = student["skills"] or "none listed yet"
+        resume_text = student["resume_filename"] or "not uploaded yet"
+        return _tr(
+            style,
+            f"Your Student Details currently show **{student['course']} ({student['year_of_study']})** at **{student['college_name']}**.\n"
+            f"- Saved Skills: {skills_text}\n- Resume on file: {resume_text}\n\n"
+            "Tip: Keep 5–8 concrete technical skills and an updated PDF resume under **Student Details**, and never share your Aadhaar/PAN/bank passbook before verifying an employer's official portal.",
+            f"మీ విద్యా ప్రొఫైల్ ప్రకారం: **{student['course']} ({student['year_of_study']})**, **{student['college_name']}**.\n"
+            f"- నైపుణ్యాలు: {skills_text}\n- రెస్యూమ్: {resume_text}\n\nసూచన: Student Details లో మీ నైపుణ్యాలు & రెస్యూమ్ అప్‌డేట్ చేసి ఉంచండి.",
+            f"Mee Student Details prakaram: **{student['course']} ({student['year_of_study']})**, **{student['college_name']}**.\n"
+            f"- Skills: {skills_text}\n- Resume: {resume_text}\n\nTip: Student Details lo skills & PDF resume update chesi unchandi, kani unknown recruiters ki Aadhaar/PAN/bank details eppudu pampoddu.",
         )
 
-    # 4. General help / default grounded response (honestly notes external LLM key status when needed)
-    settings = get_settings()
-    if te:
-        note = (
-            ""
-            if settings.ai_llm_configured
-            else "\n\n(గమనిక: సాధారణ ఓపెన్-ఎండెడ్ సంభాషణల కోసం బాహ్య LLM `AI_API_KEY` `backend/.env` లో ఇంకా సెట్ చేయబడలేదు; ప్రస్తుతం NEXORA యొక్క అంతర్నిర్మిత భద్రతా సహాయక వ్యవస్థ మీ అసలు ఖాతా డేటా ఆధారంగా సమాధానం ఇస్తోంది.)"
-        )
-        return (
-            f"నమస్కారం {student['full_name']}! నేను NEXORA AI Assistant.\n"
-            "నేను మీకు ఈ విషయాల్లో సహాయం చేయగలను:\n"
-            "• మీ స్కాన్ చేసిన ఇమెయిల్ హెచ్చరికలు మరియు 0–100 రిస్క్ స్కోర్ వివరించడం\n"
-            "• నకిలీ ఇంటర్న్‌షిప్ ఫీజులు, లింక్‌లు మరియు డొమైన్ నకిలీలను గుర్తించడం\n"
-            "• Stipend, CTC, Offer Letter వంటి పదాలను అర్థం చేసుకోవడం\n"
-            "• మీ Gmail స్కానర్ మరియు గార్డియన్ రక్షణ స్థితిని తనిఖీ చేయడం\n\n"
-            "ఉదాహరణకు: 'నా తాజా High Risk హెచ్చరికను వివరించు' లేదా 'నకిలీ ఇంటర్న్‌షిప్‌ను ఎలా గుర్తించాలి?' అని అడగండి."
-            + note
-        )
-
-    note = (
-        ""
-        if settings.ai_llm_configured
-        else "\n\n(Note: External conversational LLM `AI_API_KEY` is not configured in `backend/.env`, so I am running in NEXORA Grounded Assistant mode using your verified backend security data and recruitment safety rules.)"
-    )
-    return (
-        f"Hello {student['full_name']}, I am Nexora AI Assistant.\n"
-        "I can help you with:\n"
-        "- Explaining any scanned internship or job email alert and its 0–100 risk score\n"
-        "- Checking your live Gmail scanner, unread notifications, and Guardian protection status\n"
-        "- Understanding recruitment terms (stipend, CTC, offer letters) and spotting fee/OTP/domain scams\n\n"
-        "Try asking: \"Explain my latest email alert\", \"Check my dashboard protection status\", or \"How do I spot a fake internship fee?\""
-        + note
+    # 9. General fallback (concise, helpful, explicitly honest about external LLM key if open-ended)
+    return _tr(
+        style,
+        f"I didn't find a direct keyword match in your NEXORA account for \"{message[:60]}\", and external generative AI (`GEMINI_API_KEY` / `AI_API_KEY`) is not configured yet on this server.\n\n"
+        "You can ask me specifically about:\n- Your scanned email alerts or a specific company name\n- Evaluating an offer text you paste here (e.g. fee/UPI/OTP requests)\n- Your Gmail scanner, Guardian status, or Student Details.",
+        f"మీరు అడిగిన \"{message[:50]}\" ప్రశ్నకు పూర్తి సమాధానం ఇవ్వడానికి సర్వర్‌లో బాహ్య AI కీ (`GEMINI_API_KEY` / `AI_API_KEY`) ఇంకా సెట్ చేయబడలేదు.\n\n"
+        "ప్రస్తుతం నేను మీ స్కాన్ చేసిన ఇమెయిల్ హెచ్చరికలు, రిస్క్ స్కోర్లు, అనుమానాస్పద ఆఫర్ సందేశాల తనిఖీ మరియు Gmail/గార్డియన్ స్థితి గురించి ఖచ్చితంగా సహాయం చేయగలను.",
+        f"Mee question \"{message[:50]}\" open-ended general question la undi — server lo external LLM key (`GEMINI_API_KEY` leka `AI_API_KEY`) inka add cheyaledu.\n\n"
+        "Prasthutham meeru nannu mee scanned alerts, suspicious offer message paste chesi fake aa real aa check cheyyadam, Gmail/Guardian status, leda stipend/fee doubts direct ga adagochu!",
     )
 
 
@@ -357,18 +624,19 @@ def generate_assistant_reply(
     message: str,
     history: List[AssistantMessage],
     language: str,
-) -> Tuple[str, str, bool]:
+) -> Tuple[str, str, bool, str]:
     """
     Generate an assistant response grounded in user's authorized backend context.
-    Returns (reply_text, assistant_mode, llm_configured).
+    Returns (reply_text, assistant_mode, llm_configured, reply_style).
     """
     settings = get_settings()
     context = build_student_context(db, user)
+    reply_style = detect_reply_style(message, language)
 
     if settings.ai_llm_configured:
-        llm_reply = _call_external_llm(message, history, context, language)
+        llm_reply = _call_external_llm(message, history, context, reply_style)
         if llm_reply:
-            return llm_reply, "external_llm+grounded_context", True
+            return llm_reply, "external_llm+grounded_context", True, reply_style
 
-    fallback_reply = _rule_based_assistant_reply(message, context, language)
-    return fallback_reply, "grounded_nexora_assistant", settings.ai_llm_configured
+    fallback_reply = _smart_grounded_reply(message, context, reply_style)
+    return fallback_reply, "grounded_nexora_assistant", settings.ai_llm_configured, reply_style

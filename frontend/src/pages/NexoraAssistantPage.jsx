@@ -382,7 +382,7 @@ export default function NexoraAssistantPage() {
                         <div className="pt-1 border-t border-slate-800/80">
                           <VoiceExplanationControls
                             text={msg.content}
-                            lang={msg.metadata?.language || voiceLanguage || uiLanguage}
+                            lang={msg.metadata?.tts_lang || msg.metadata?.language || voiceLanguage || uiLanguage}
                           />
                         </div>
                       )}

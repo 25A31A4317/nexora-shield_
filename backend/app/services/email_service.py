@@ -9,6 +9,40 @@ import httpx
 from app.config import get_settings
 
 
+def _send_via_resend_https(
+    api_key: str,
+    from_name: str,
+    from_email: str,
+    to_email: str,
+    subject: str,
+    plain_body: str,
+    html_body: Optional[str],
+) -> Tuple[bool, Optional[str]]:
+    """Send email over HTTPS port 443 via Resend Email API (works on Render Free Tier)."""
+    sender_header = f"{from_name or 'NEXORA Protection'} <{from_email}>"
+    try:
+        with httpx.Client(timeout=15.0) as client:
+            resp = client.post(
+                "https://api.resend.com/emails",
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "from": sender_header,
+                    "to": [to_email],
+                    "subject": subject,
+                    "text": plain_body,
+                    "html": html_body or plain_body,
+                },
+            )
+        if resp.status_code in (200, 201, 202):
+            return True, None
+        return False, f"Resend API delivery error ({resp.status_code}): {resp.text[:220]}"
+    except Exception as exc:
+        return False, f"Resend API delivery error: {str(exc)}"
+
+
 def _send_via_brevo_https(
     api_key: str,
     from_name: str,
@@ -50,17 +84,29 @@ def send_smtp_email(
     html_body: Optional[str] = None,
 ) -> Tuple[bool, Optional[str]]:
     """
-    Send a real email via configured HTTPS Email API (Brevo) or SMTP server.
+    Send a real email via configured HTTPS Email API (Resend / Brevo) or SMTP server.
     Never simulates or fakes delivery if email settings are missing.
     """
     settings = get_settings()
     if not settings.smtp_configured:
         return (
             False,
-            "Email delivery is not configured. Set BREVO_API_KEY or SMTP_* variables.",
+            "Email delivery is not configured. Set RESEND_API_KEY, BREVO_API_KEY, or SMTP_* variables.",
         )
 
     from_email = settings.SMTP_FROM_EMAIL.strip() or settings.SMTP_USERNAME.strip()
+    if settings.RESEND_API_KEY.strip():
+        resend_sender = settings.RESEND_FROM_EMAIL.strip() or from_email
+        return _send_via_resend_https(
+            api_key=settings.RESEND_API_KEY.strip(),
+            from_name=settings.SMTP_FROM_NAME,
+            from_email=resend_sender,
+            to_email=to_email,
+            subject=subject,
+            plain_body=plain_body,
+            html_body=html_body,
+        )
+
     if settings.BREVO_API_KEY.strip():
         return _send_via_brevo_https(
             api_key=settings.BREVO_API_KEY.strip(),

@@ -194,13 +194,15 @@ def chat_with_assistant(
     if conv.title == "New Conversation" and not history:
         conv.title = user_text[:60] + ("..." if len(user_text) > 60 else "")
 
-    reply_text, assistant_mode, llm_configured = generate_assistant_reply(
+    reply_text, assistant_mode, llm_configured, reply_style = generate_assistant_reply(
         db=db,
         user=current_user,
         message=user_text,
         history=history,
         language=payload.language,
     )
+
+    tts_lang = "te" if reply_style == "telugu_script" else "en"
 
     user_msg = AssistantMessage(
         conversation_id=conv.id,
@@ -217,6 +219,8 @@ def chat_with_assistant(
         metadata_json=json.dumps(
             {
                 "language": payload.language,
+                "reply_style": reply_style,
+                "tts_lang": tts_lang,
                 "assistant_mode": assistant_mode,
                 "llm_configured": llm_configured,
             }
