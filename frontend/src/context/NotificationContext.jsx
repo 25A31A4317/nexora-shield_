@@ -167,6 +167,8 @@ export function NotificationProvider({ children }) {
           subscribed: true,
           active_devices_count: result.active_devices_count || 1,
         });
+      } else {
+        setPushError("Could not register push subscription on server. Please try again.");
       }
     } catch (err) {
       setBrowserPermission(window.Notification.permission);

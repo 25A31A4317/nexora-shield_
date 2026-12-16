@@ -27,6 +27,21 @@ export async function getActiveBrowserSubscription() {
   return reg.pushManager.getSubscription();
 }
 
+async function waitForActiveRegistration(timeoutMs = 10000) {
+  const reg = await navigator.serviceWorker.register("/sw.js");
+  if (reg.active) return reg;
+  const ready = await Promise.race([
+    navigator.serviceWorker.ready,
+    new Promise((_, reject) =>
+      setTimeout(
+        () => reject(new Error("Service Worker activation timed out. Ensure you are not in Incognito/InPrivate mode and refresh the page.")),
+        timeoutMs
+      )
+    ),
+  ]);
+  return ready || reg;
+}
+
 export async function subscribeBrowserToPush() {
   if (!isPushSupported()) {
     throw new Error("Push notifications are not supported by this browser.");
@@ -42,7 +57,11 @@ export async function subscribeBrowserToPush() {
       : await window.Notification.requestPermission();
 
   if (permission !== "granted") {
-    return { permission, subscribed: false };
+    throw new Error(
+      permission === "denied"
+        ? "Notification permission was blocked in browser settings."
+        : "Browser notification popup was closed without clicking Allow. Click Allow on the address bar prompt."
+    );
   }
 
   const cfgRes = await api.get("/api/notifications/push/config");
@@ -50,15 +69,28 @@ export async function subscribeBrowserToPush() {
     throw new Error("Server Web Push VAPID keys are not configured.");
   }
 
-  const reg = await navigator.serviceWorker.register("/sw.js");
-  await navigator.serviceWorker.ready;
+  const reg = await waitForActiveRegistration(10000);
+  const appKey = urlBase64ToUint8Array(cfgRes.data.vapid_public_key);
 
   let subscription = await reg.pushManager.getSubscription();
   if (!subscription) {
-    subscription = await reg.pushManager.subscribe({
-      userVisibleOnly: true,
-      applicationServerKey: urlBase64ToUint8Array(cfgRes.data.vapid_public_key),
-    });
+    try {
+      subscription = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: appKey,
+      });
+    } catch (subErr) {
+      if (subErr?.name === "InvalidStateError") {
+        const stale = await reg.pushManager.getSubscription();
+        if (stale) await stale.unsubscribe();
+        subscription = await reg.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: appKey,
+        });
+      } else {
+        throw subErr;
+      }
+    }
   }
 
   const subJson = subscription.toJSON();
