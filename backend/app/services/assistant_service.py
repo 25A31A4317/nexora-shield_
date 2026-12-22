@@ -298,9 +298,11 @@ def _build_llm_system_prompt(context: Dict[str, Any], reply_style: str) -> str:
         f"{style_rule}\n\n"
         "Strict Security & Accuracy Rules:\n"
         "1. Answer the user's specific question directly like ChatGPT — never give a generic canned template.\n"
-        "2. Ground all statements about the student's scanned emails, risk scores, Gmail scanner status, Guardian status, and academic profile strictly in VERIFIED_STUDENT_CONTEXT below.\n"
-        "3. Never invent email scan results, company verification results, or alerts. Never declare an unverified offer 100% genuine.\n"
-        "4. Never expose or ask for OAuth tokens, passwords, OTPs, or banking credentials.\n\n"
+        "2. Do NOT mention or repeat the student's name, college, university, course, or year of study unless the user explicitly asks about their profile, college, resume, or personalized eligibility/fit.\n"
+        "3. Ground any statements about the student's scanned emails, risk scores, Gmail scanner status, Guardian status, or profile strictly in VERIFIED_STUDENT_CONTEXT below.\n"
+        "4. Never invent email scan results, company verification results, or alerts. Never declare an unverified offer 100% genuine.\n"
+        "5. Never expose or ask for OAuth tokens, passwords, OTPs, or banking credentials.\n"
+        "6. Format cleanly using plain text and simple numbered or '-' bullet points (avoid markdown **bold** asterisks or backticks).\n\n"
         f"VERIFIED_STUDENT_CONTEXT:\n{json.dumps(compact_ctx, ensure_ascii=False)}"
     )
 
