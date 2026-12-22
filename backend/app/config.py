@@ -50,7 +50,7 @@ class Settings(BaseSettings):
     AI_API_BASE_URL: str = "https://api.openai.com/v1"
     AI_MODEL: str = "gpt-4o-mini"
     GEMINI_API_KEY: str = ""
-    GEMINI_MODEL: str = "gemini-2.5-flash"
+    GEMINI_MODEL: str = "gemini-3.5-flash-lite"
 
     # Optional Admin bootstrap
     ADMIN_EMAIL: str = ""

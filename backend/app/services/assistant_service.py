@@ -279,6 +279,46 @@ def _build_llm_system_prompt(context: Dict[str, Any], reply_style: str) -> str:
     )
 
 
+_DISCOVERED_GEMINI_MODELS: Dict[str, str] = {}
+
+
+def _discover_active_gemini_models(client: httpx.Client, api_key: str) -> List[str]:
+    get_fn = getattr(client, "get", None)
+    if not callable(get_fn):
+        return []
+    try:
+        resp = get_fn(
+            "https://generativelanguage.googleapis.com/v1beta/models",
+            params={"key": api_key},
+        )
+        if getattr(resp, "status_code", 0) != 200:
+            return []
+        models = (resp.json() or {}).get("models") or []
+    except Exception:
+        return []
+
+    ranked: List[Tuple[int, str]] = []
+    for item in models:
+        name = (item.get("name") or "").replace("models/", "").strip()
+        methods = item.get("supportedGenerationMethods") or []
+        lowered = name.lower()
+        if not name or "generateContent" not in methods:
+            continue
+        if any(skip in lowered for skip in ("embedding", "image", "-tts", "robotics", "computer-use", "live", "veo", "imagen", "gemma")):
+            continue
+        score = 50
+        if "flash" in lowered:
+            score += 30
+        if "3." in lowered or "3-" in lowered:
+            score += 15
+        if "lite" in lowered:
+            score += 5
+        ranked.append((score, name))
+
+    ranked.sort(key=lambda pair: (pair[0], pair[1]), reverse=True)
+    return [name for _, name in ranked[:4]]
+
+
 def _call_gemini_api(
     api_key: str,
     model_name: str,
@@ -292,15 +332,35 @@ def _call_gemini_api(
         contents.append({"role": role, "parts": [{"text": h.content}]})
     contents.append({"role": "user", "parts": [{"text": message}]})
 
+    key_sig = api_key[:12]
     candidate_models = []
-    for m in (model_name, "gemini-2.0-flash", "gemini-2.5-flash-lite"):
+    cached_model = _DISCOVERED_GEMINI_MODELS.get(key_sig)
+    for m in (
+        cached_model,
+        model_name,
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash",
+        "gemini-3.8-flash",
+        "gemini-3.1-flash-lite",
+        "gemini-2.5-flash",
+    ):
         if m and m not in candidate_models:
             candidate_models.append(m)
 
     last_error = None
+    tried = set()
+    discovery_done = False
+
     try:
         with httpx.Client(timeout=25.0) as client:
-            for candidate in candidate_models:
+            idx = 0
+            while idx < len(candidate_models):
+                candidate = candidate_models[idx]
+                idx += 1
+                if candidate in tried:
+                    continue
+                tried.add(candidate)
+
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{candidate}:generateContent"
                 resp = client.post(
                     url,
@@ -319,6 +379,7 @@ def _call_gemini_api(
                         parts = (candidates[0].get("content") or {}).get("parts") or []
                         text = "".join(p.get("text", "") for p in parts).strip()
                         if text:
+                            _DISCOVERED_GEMINI_MODELS[key_sig] = candidate
                             return text, None
                     last_error = f"Gemini returned empty response for {candidate}"
                 else:
@@ -331,6 +392,18 @@ def _call_gemini_api(
                     # Stop retrying alternate models if API key itself is invalid/unauthorized
                     if resp.status_code in (400, 401, 403) and "not found" not in (err_msg or "").lower():
                         break
+
+                    # If Google mentions a replacement model (e.g. "use models/gemini-3.5-flash-lite") or returns 404,
+                    # dynamically queue both the suggested model and live /v1beta/models list!
+                    if resp.status_code == 404:
+                        for match in re.findall(r"use models/([A-Za-z0-9_.-]+)", err_msg, flags=re.IGNORECASE):
+                            if match not in tried and match not in candidate_models:
+                                candidate_models.insert(idx, match)
+                        if not discovery_done:
+                            discovery_done = True
+                            for live_model in _discover_active_gemini_models(client, api_key):
+                                if live_model not in tried and live_model not in candidate_models:
+                                    candidate_models.append(live_model)
     except Exception as exc:
         return None, f"Connection error: {str(exc)[:120]}"
     return None, last_error

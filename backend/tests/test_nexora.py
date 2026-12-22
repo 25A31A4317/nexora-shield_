@@ -1527,3 +1527,49 @@ def test_17_resend_email_delivery_and_multilingual_assistant():
     assert "HTTP 401" in err_content
     assert "not configured yet" not in err_content
 
+    # 2e. Dynamic Gemini model discovery when configured model returns 404 deprecation
+    class _FakeDiscoveryGeminiClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def get(self, url, **kwargs):
+            return SimpleNamespace(
+                status_code=200,
+                json=lambda: {
+                    "models": [
+                        {"name": "models/gemini-3.5-flash-lite", "supportedGenerationMethods": ["generateContent"]}
+                    ]
+                },
+            )
+
+        def post(self, url, **kwargs):
+            if "gemini-3.5-flash-lite" in url:
+                return SimpleNamespace(
+                    status_code=200,
+                    json=lambda: {
+                        "candidates": [
+                            {"content": {"parts": [{"text": "Python is a high-level programming language."}]}}
+                        ]
+                    },
+                )
+            return SimpleNamespace(
+                status_code=404,
+                json=lambda: {"error": {"message": "This model models/legacy is no longer available to new users."}},
+            )
+
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "AQ.DiscoveryTestKey", "GEMINI_MODEL": "gemini-legacy-test"}):
+        get_settings.cache_clear()
+        with patch("app.services.assistant_service.httpx.Client", return_value=_FakeDiscoveryGeminiClient()):
+            r_disc = client.post(
+                "/api/assistant/chat",
+                json={"message": "what is meant python", "language": "en"},
+                headers=headers,
+            )
+    get_settings.cache_clear()
+    assert r_disc.status_code == 200
+    assert r_disc.json()["assistant_mode"] == "external_llm+grounded_context"
+    assert "programming language" in r_disc.json()["assistant_message"]["content"]
+
