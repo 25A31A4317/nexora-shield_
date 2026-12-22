@@ -251,6 +251,31 @@ def build_student_context(db: Session, user: User) -> Dict[str, Any]:
     }
 
 
+def _compact_context_for_llm(context: Dict[str, Any], reply_style: str) -> Dict[str, Any]:
+    use_te = reply_style == "telugu_script"
+    compact_alerts = []
+    for a in (context.get("recent_alerts") or [])[:5]:
+        compact_alerts.append(
+            {
+                "subject": a.get("subject"),
+                "sender_email": a.get("sender_email"),
+                "claimed_company": a.get("claimed_company"),
+                "risk_category": a.get("risk_category"),
+                "risk_score": a.get("risk_score"),
+                "company_verification_status": a.get("company_verification_status"),
+                "reasons": (a.get("reasons_te") if use_te else a.get("reasons_en")) or [],
+                "recommended_action": a.get("recommended_action_te") if use_te else a.get("recommended_action_en"),
+            }
+        )
+    return {
+        "student": context.get("student"),
+        "scanner": context.get("scanner"),
+        "guardian": context.get("guardian"),
+        "stats": context.get("stats"),
+        "recent_alerts": compact_alerts,
+    }
+
+
 def _build_llm_system_prompt(context: Dict[str, Any], reply_style: str) -> str:
     if reply_style == "telugu_script":
         style_rule = (
@@ -267,6 +292,7 @@ def _build_llm_system_prompt(context: Dict[str, Any], reply_style: str) -> str:
             "The user is writing in English. Respond clearly, helpfully, and conversationally in English."
         )
 
+    compact_ctx = _compact_context_for_llm(context, reply_style)
     return (
         "You are NEXORA AI Assistant, an intelligent cybersecurity, internship safety, and student career assistant inside NEXORA. "
         f"{style_rule}\n\n"
@@ -275,7 +301,7 @@ def _build_llm_system_prompt(context: Dict[str, Any], reply_style: str) -> str:
         "2. Ground all statements about the student's scanned emails, risk scores, Gmail scanner status, Guardian status, and academic profile strictly in VERIFIED_STUDENT_CONTEXT below.\n"
         "3. Never invent email scan results, company verification results, or alerts. Never declare an unverified offer 100% genuine.\n"
         "4. Never expose or ask for OAuth tokens, passwords, OTPs, or banking credentials.\n\n"
-        f"VERIFIED_STUDENT_CONTEXT:\n{json.dumps(context, ensure_ascii=False)}"
+        f"VERIFIED_STUDENT_CONTEXT:\n{json.dumps(compact_ctx, ensure_ascii=False)}"
     )
 
 
@@ -339,9 +365,9 @@ def _call_gemini_api(
         cached_model,
         model_name,
         "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
         "gemini-3.5-flash",
         "gemini-3.8-flash",
-        "gemini-3.1-flash-lite",
         "gemini-2.5-flash",
     ):
         if m and m not in candidate_models:
@@ -350,28 +376,44 @@ def _call_gemini_api(
     last_error = None
     tried = set()
     discovery_done = False
+    attempts = 0
+    max_attempts = 4
 
     try:
-        with httpx.Client(timeout=25.0) as client:
+        with httpx.Client(timeout=httpx.Timeout(connect=8.0, read=18.0, write=10.0, pool=8.0)) as client:
             idx = 0
-            while idx < len(candidate_models):
+            while idx < len(candidate_models) and attempts < max_attempts:
                 candidate = candidate_models[idx]
                 idx += 1
                 if candidate in tried:
                     continue
                 tried.add(candidate)
+                attempts += 1
 
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{candidate}:generateContent"
-                resp = client.post(
-                    url,
-                    params={"key": api_key},
-                    headers={"Content-Type": "application/json"},
-                    json={
-                        "system_instruction": {"parts": [{"text": system_prompt}]},
-                        "contents": contents,
-                        "generationConfig": {"temperature": 0.4, "maxOutputTokens": 900},
-                    },
-                )
+                if "gemini-3" in candidate.lower():
+                    gen_config: Dict[str, Any] = {
+                        "maxOutputTokens": 800,
+                        "thinkingConfig": {"thinking_level": "MINIMAL"},
+                    }
+                else:
+                    gen_config = {"temperature": 0.4, "maxOutputTokens": 800}
+
+                try:
+                    resp = client.post(
+                        url,
+                        params={"key": api_key},
+                        headers={"Content-Type": "application/json"},
+                        json={
+                            "system_instruction": {"parts": [{"text": system_prompt}]},
+                            "contents": contents,
+                            "generationConfig": gen_config,
+                        },
+                    )
+                except Exception as exc:
+                    last_error = f"Connection error ({candidate}): {str(exc)[:120]}"
+                    continue
+
                 if resp.status_code == 200:
                     data = resp.json()
                     candidates = data.get("candidates") or []
@@ -388,7 +430,7 @@ def _call_gemini_api(
                         err_msg = ((resp.json() or {}).get("error") or {}).get("message") or ""
                     except Exception:
                         err_msg = ""
-                    last_error = f"HTTP {resp.status_code}" + (f": {err_msg[:140]}" if err_msg else "")
+                    last_error = f"HTTP {resp.status_code} ({candidate})" + (f": {err_msg[:140]}" if err_msg else "")
                     # Stop retrying alternate models if API key itself is invalid/unauthorized
                     if resp.status_code in (400, 401, 403) and "not found" not in (err_msg or "").lower():
                         break
