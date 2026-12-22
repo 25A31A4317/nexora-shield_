@@ -285,36 +285,55 @@ def _call_gemini_api(
     system_prompt: str,
     history: List[AssistantMessage],
     message: str,
-) -> Optional[str]:
+) -> Tuple[Optional[str], Optional[str]]:
     contents = []
     for h in history[-10:]:
         role = "model" if h.role == "assistant" else "user"
         contents.append({"role": role, "parts": [{"text": h.content}]})
     contents.append({"role": "user", "parts": [{"text": message}]})
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+    candidate_models = []
+    for m in (model_name, "gemini-2.0-flash", "gemini-2.5-flash-lite"):
+        if m and m not in candidate_models:
+            candidate_models.append(m)
+
+    last_error = None
     try:
         with httpx.Client(timeout=25.0) as client:
-            resp = client.post(
-                url,
-                headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-                json={
-                    "system_instruction": {"parts": [{"text": system_prompt}]},
-                    "contents": contents,
-                    "generationConfig": {"temperature": 0.4, "maxOutputTokens": 900},
-                },
-            )
-            if resp.status_code == 200:
-                data = resp.json()
-                candidates = data.get("candidates") or []
-                if candidates:
-                    parts = (candidates[0].get("content") or {}).get("parts") or []
-                    text = "".join(p.get("text", "") for p in parts).strip()
-                    if text:
-                        return text
-    except Exception:
-        return None
-    return None
+            for candidate in candidate_models:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{candidate}:generateContent"
+                resp = client.post(
+                    url,
+                    params={"key": api_key},
+                    headers={"Content-Type": "application/json"},
+                    json={
+                        "system_instruction": {"parts": [{"text": system_prompt}]},
+                        "contents": contents,
+                        "generationConfig": {"temperature": 0.4, "maxOutputTokens": 900},
+                    },
+                )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    candidates = data.get("candidates") or []
+                    if candidates:
+                        parts = (candidates[0].get("content") or {}).get("parts") or []
+                        text = "".join(p.get("text", "") for p in parts).strip()
+                        if text:
+                            return text, None
+                    last_error = f"Gemini returned empty response for {candidate}"
+                else:
+                    err_msg = ""
+                    try:
+                        err_msg = ((resp.json() or {}).get("error") or {}).get("message") or ""
+                    except Exception:
+                        err_msg = ""
+                    last_error = f"HTTP {resp.status_code}" + (f": {err_msg[:140]}" if err_msg else "")
+                    # Stop retrying alternate models if API key itself is invalid/unauthorized
+                    if resp.status_code in (400, 401, 403) and "not found" not in (err_msg or "").lower():
+                        break
+    except Exception as exc:
+        return None, f"Connection error: {str(exc)[:120]}"
+    return None, last_error
 
 
 def _call_openai_compat_api(
@@ -324,7 +343,7 @@ def _call_openai_compat_api(
     system_prompt: str,
     history: List[AssistantMessage],
     message: str,
-) -> Optional[str]:
+) -> Tuple[Optional[str], Optional[str]]:
     # Auto-detect Groq key if base_url was left as default OpenAI
     effective_base = base_url.rstrip("/")
     effective_model = model_name
@@ -352,10 +371,11 @@ def _call_openai_compat_api(
             if resp.status_code == 200:
                 content = resp.json()["choices"][0]["message"]["content"].strip()
                 if content:
-                    return content
-    except Exception:
-        return None
-    return None
+                    return content, None
+                return None, "OpenAI-compatible provider returned empty response"
+            return None, f"HTTP {resp.status_code}"
+    except Exception as exc:
+        return None, f"Connection error: {str(exc)[:120]}"
 
 
 def _call_external_llm(
@@ -363,39 +383,42 @@ def _call_external_llm(
     history: List[AssistantMessage],
     context: Dict[str, Any],
     reply_style: str,
-) -> Optional[str]:
+) -> Tuple[Optional[str], Optional[str]]:
     settings = get_settings()
     if not settings.ai_llm_configured:
-        return None
+        return None, None
 
     system_prompt = _build_llm_system_prompt(context, reply_style)
     gemini_key = settings.GEMINI_API_KEY.strip()
     ai_key = settings.AI_API_KEY.strip()
+    gemini_model = settings.GEMINI_MODEL.strip() or "gemini-2.5-flash"
+    last_error = None
 
     if gemini_key:
-        reply = _call_gemini_api(
+        reply, err = _call_gemini_api(
             api_key=gemini_key,
-            model_name=settings.GEMINI_MODEL.strip() or "gemini-2.5-flash",
+            model_name=gemini_model,
             system_prompt=system_prompt,
             history=history,
             message=message,
         )
         if reply:
-            return reply
+            return reply, None
+        last_error = err
 
-    if ai_key.startswith("AIza"):
-        reply = _call_gemini_api(
+    if ai_key.startswith(("AIza", "AQ.")):
+        reply, err = _call_gemini_api(
             api_key=ai_key,
-            model_name=settings.GEMINI_MODEL.strip() or "gemini-2.5-flash",
+            model_name=gemini_model,
             system_prompt=system_prompt,
             history=history,
             message=message,
         )
         if reply:
-            return reply
-
-    if ai_key:
-        return _call_openai_compat_api(
+            return reply, None
+        last_error = err
+    elif ai_key:
+        reply, err = _call_openai_compat_api(
             api_key=ai_key,
             base_url=settings.AI_API_BASE_URL,
             model_name=settings.AI_MODEL,
@@ -403,8 +426,11 @@ def _call_external_llm(
             history=history,
             message=message,
         )
+        if reply:
+            return reply, None
+        last_error = err
 
-    return None
+    return None, last_error
 
 
 def _tr(style: str, en: str, te_script: str, roman_te: str) -> str:
@@ -458,6 +484,8 @@ def _smart_grounded_reply(
     message: str,
     context: Dict[str, Any],
     style: str,
+    llm_configured: bool = False,
+    llm_error: Optional[str] = None,
 ) -> str:
     q = message.lower().strip()
     student = context["student"]
@@ -525,8 +553,8 @@ def _smart_grounded_reply(
             f"Kanipinchina signs:\n{bullets}\n\nAdvice: Dabbulu/UPI/OTP eppudu ivvoddu — official company careers page lo check chesaka matrame proceed avvandi.",
         )
 
-    # 4. General Alerts / Latest Risk summary
-    if any(k in q for k in ("alert", "score", "latest", "high risk", "unsafe", "scanned", "my email", "హెచ్చరిక", "స్కోరు", "ఇమెయిల్")):
+    # 4. General Alerts / Latest Risk summary / Mail doubt
+    if any(k in q for k in ("alert", "score", "latest", "high risk", "unsafe", "scanned", "my email", "my mail", "inbox", "హెచ్చరిక", "స్కోరు", "ఇమెయిల్")):
         if not alerts:
             return _tr(
                 style,
@@ -606,7 +634,19 @@ def _smart_grounded_reply(
             f"- Skills: {skills_text}\n- Resume: {resume_text}\n\nTip: Student Details lo skills & PDF resume update chesi unchandi, kani unknown recruiters ki Aadhaar/PAN/bank details eppudu pampoddu.",
         )
 
-    # 9. General fallback (concise, helpful, explicitly honest about external LLM key if open-ended)
+    # 9. General fallback (concise, helpful, explicitly honest about external LLM status)
+    if llm_configured:
+        err_suffix = f" ({llm_error})" if llm_error else ""
+        return _tr(
+            style,
+            f"Your external LLM key is present on the server, but the AI provider rejected or could not complete this request{err_suffix}.\n\n"
+            "Tip: If you used a Google AI Studio key, verify **Generative Language API** / key validity in Google AI Studio (or add a Groq key `gsk_...` in `AI_API_KEY`). Meanwhile, paste the suspicious email text or company name here and I can analyze it directly!",
+            f"సర్వర్‌లో బాహ్య AI కీ సెట్ చేయబడింది కానీ AI ప్రొవైడర్ అభ్యర్థన విఫలమైంది{err_suffix}.\n\n"
+            "మీ Google AI Studio కీ పని చేస్తుందో లేదో తనిఖీ చేయండి, లేదా అనుమానాస్పద ఇమెయిల్ టెక్స్ట్ ఇక్కడ పేస్ట్ చేసి అడగండి.",
+            f"Server lo mee AI key undi kani external AI provider request accept cheyaledu{err_suffix}.\n\n"
+            "Google AI Studio lo aa key active ga undo ledo check cheyyandi (leka free Groq key `AI_API_KEY` lo pettochu). Ee lopala mee mail lo unna text leda company peru ikkada paste chesthe nenu direct ga check chesi chepputhanu!",
+        )
+
     return _tr(
         style,
         f"I didn't find a direct keyword match in your NEXORA account for \"{message[:60]}\", and external generative AI (`GEMINI_API_KEY` / `AI_API_KEY`) is not configured yet on this server.\n\n"
@@ -632,11 +672,18 @@ def generate_assistant_reply(
     settings = get_settings()
     context = build_student_context(db, user)
     reply_style = detect_reply_style(message, language)
+    llm_error = None
 
     if settings.ai_llm_configured:
-        llm_reply = _call_external_llm(message, history, context, reply_style)
+        llm_reply, llm_error = _call_external_llm(message, history, context, reply_style)
         if llm_reply:
             return llm_reply, "external_llm+grounded_context", True, reply_style
 
-    fallback_reply = _smart_grounded_reply(message, context, reply_style)
+    fallback_reply = _smart_grounded_reply(
+        message,
+        context,
+        reply_style,
+        llm_configured=settings.ai_llm_configured,
+        llm_error=llm_error,
+    )
     return fallback_reply, "grounded_nexora_assistant", settings.ai_llm_configured, reply_style

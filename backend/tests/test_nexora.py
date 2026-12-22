@@ -1479,5 +1479,51 @@ def test_17_resend_email_delivery_and_multilingual_assistant():
     assert gem_data["assistant_message"]["metadata"]["reply_style"] == "roman_telugu"
     assert len(gemini_calls) == 1
     assert "generativelanguage.googleapis.com" in gemini_calls[0][0]
+    assert gemini_calls[0][1]["params"]["key"] == "AIzaSyFakeTestKeyForUnitTests"
     assert "Roman Telugu" in gemini_calls[0][1]["json"]["system_instruction"]["parts"][0]["text"]
+
+    # 2c. Google AI Studio AQ. key placed in AI_API_KEY also routes to Gemini cleanly
+    gemini_calls.clear()
+    with patch.dict(os.environ, {"AI_API_KEY": "AQ.Ab8FakeTestKey123", "GEMINI_API_KEY": ""}):
+        get_settings.cache_clear()
+        with patch("app.services.assistant_service.httpx.Client", return_value=_FakeGeminiClient()):
+            r_aq = client.post(
+                "/api/assistant/chat",
+                json={"message": "What are my risks?", "language": "en"},
+                headers=headers,
+            )
+    get_settings.cache_clear()
+    assert r_aq.status_code == 200
+    assert r_aq.json()["assistant_mode"] == "external_llm+grounded_context"
+    assert len(gemini_calls) == 1
+    assert "generativelanguage.googleapis.com" in gemini_calls[0][0]
+    assert gemini_calls[0][1]["params"]["key"] == "AQ.Ab8FakeTestKey123"
+
+    # 2d. If external LLM rejects request (401), fallback reports provider rejection instead of "not configured yet"
+    class _FakeRejectGeminiClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def post(self, url, **kwargs):
+            return SimpleNamespace(
+                status_code=401,
+                json=lambda: {"error": {"message": "API key invalid"}},
+            )
+
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "AQ.BadKey"}):
+        get_settings.cache_clear()
+        with patch("app.services.assistant_service.httpx.Client", return_value=_FakeRejectGeminiClient()):
+            r_err = client.post(
+                "/api/assistant/chat",
+                json={"message": "Explain quantum computing", "language": "en"},
+                headers=headers,
+            )
+    get_settings.cache_clear()
+    assert r_err.status_code == 200
+    err_content = r_err.json()["assistant_message"]["content"]
+    assert "HTTP 401" in err_content
+    assert "not configured yet" not in err_content
 
